@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""orca-janitor: cached dependency setup and safe worktree cleanup for Orca repos.
+
+  orca-janitor deps [DIR ...]      install dependencies from the shared caches
+  orca-janitor clean [--apply]     list (or remove) old and unused worktrees
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+# Never let a read-only scan rewrite a worktree's index.
+ENV = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+DAY = 86400
+# Ignored paths that can be regenerated. Any other ignored file keeps the worktree.
+REGENERABLE = {
+    "node_modules", "target", ".venv", ".DS_Store", "__pycache__",
+    ".pytest_cache", ".ruff_cache", ".mypy_cache", ".next", ".turbo",
+}
+
+
+def run(*cmd, timeout=60):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, env=ENV, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return subprocess.CompletedProcess(cmd, 127, "", str(e))
+
+
+def git(path, *args):
+    return run("git", "-C", str(path), *args)
+
+
+def out(path, *args):
+    r = git(path, *args)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+# ---------------------------------------------------------------- worktrees
+
+def worktrees(repo):
+    """Every worktree of repo, main one first."""
+    r = git(repo, "worktree", "list", "--porcelain", "-z")
+    result = []
+    for block in r.stdout.split("\0\0"):
+        fields = dict(l.partition(" ")[::2] for l in block.split("\0") if l)
+        if "worktree" in fields:
+            result.append(fields)
+    return result
+
+
+def base_ref(repo):
+    ref = out(repo, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD")
+    if ref:
+        return ref
+    for ref in ("origin/main", "origin/master", "main", "master"):
+        if out(repo, "rev-parse", "-q", "--verify", ref + "^{commit}"):
+            return ref
+    return None
+
+
+def merged_pr_heads(repo):
+    """Commits that were the tip of a merged GitHub PR; empty when unavailable."""
+    if "github.com" not in (out(repo, "remote", "get-url", "origin") or ""):
+        return set()
+    try:
+        r = subprocess.run(
+            ["gh", "pr", "list", "--state", "merged", "--limit", "500", "--json", "headRefOid"],
+            cwd=repo, capture_output=True, text=True, timeout=20)
+        if r.returncode == 0:
+            return {p["headRefOid"] for p in json.loads(r.stdout)}
+        error = r.stderr.strip()
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        error = str(e)
+    print(f"warning: {repo}: no PR data, using local git only ({error})", file=sys.stderr)
+    return set()
+
+
+def is_merged(path, head, base, pr_heads):
+    if head in pr_heads:
+        return True
+    if not base:
+        return False
+    if git(path, "merge-base", "--is-ancestor", head, base).returncode == 0:
+        return True
+    # Squash merges: merging again would change nothing.
+    r = git(path, "merge-tree", "--write-tree", base, head)
+    return r.returncode == 0 and r.stdout.split("\n")[0] == out(path, "rev-parse", base + "^{tree}")
+
+
+def last_used(path):
+    """Latest sign of use: commit, checkout, or a change in the top or build directories."""
+    times = [int(out(path, "log", "-1", "--format=%ct") or time.time())]
+    gitdir = Path(out(path, "rev-parse", "--absolute-git-dir") or path)
+    for p in (gitdir / "HEAD", gitdir / "logs/HEAD", Path(path), Path(path, "target"),
+              Path(path, "target/debug"), Path(path, "target/release")):
+        try:
+            times.append(p.stat().st_mtime)
+        except OSError:
+            pass
+    return max(times)
+
+
+def valuable_ignored(status):
+    """Ignored entries in `git status --porcelain -z --ignored` that cannot be regenerated."""
+    paths = [e[3:].rstrip("/") for e in status.split("\0") if e.startswith("!! ")]
+    return [p for p in paths if Path(p).name not in REGENERABLE and not p.endswith(".husky/_")]
+
+
+def process_paths():
+    """Working directories, executables and arguments of running processes."""
+    r = run("lsof", "-w", "-d", "cwd,txt", "-Fn")
+    ps = run("ps", "-axo", "command=")
+    if not r.stdout or ps.returncode != 0:
+        sys.exit("error: cannot list running processes, so cannot tell which worktrees are in use")
+    names = {l[1:] for l in r.stdout.splitlines() if l.startswith("n/")}
+    own = " ".join(sys.argv)
+    return names, [l for l in ps.stdout.splitlines() if own not in l]
+
+
+def in_use(path, processes):
+    names, commands = processes
+    prefix = path + "/"
+    return (any(n == path or n.startswith(prefix) for n in names)
+            or any(prefix in c or c.endswith(path) or path + " " in c for c in commands))
+
+
+def judge(wt, base, pr_heads, processes, pinned, opts):
+    """Return (remove?, reason)."""
+    path, head = wt["worktree"], wt.get("HEAD", "")
+    if "locked" in wt:
+        return False, "locked"
+    if path in pinned:
+        return False, "pinned in Orca"
+    if "prunable" in wt or not os.path.isdir(path):
+        return False, "folder missing (git worktree prune)"
+    status = git(path, "status", "--porcelain", "-z", "--ignored")
+    if status.returncode != 0:
+        return False, "git status failed"
+    if any(e and not e.startswith("!! ") for e in status.stdout.split("\0")):
+        return False, "uncommitted changes"
+    keep = valuable_ignored(status.stdout)
+    if keep:
+        return False, "local files: " + ", ".join(keep[:3])
+    if in_use(path, processes):
+        return False, "in use by a running process"
+    merged = is_merged(path, head, base, pr_heads)
+    if "detached" in wt and not merged and out(path, "rev-list", "-n1", head, "--not",
+                                               "--branches", "--remotes", "--tags") != "":
+        return False, "detached commits exist nowhere else"
+    idle = (time.time() - last_used(path)) / DAY
+    if merged and idle >= opts.merged_days:
+        return True, f"merged, idle {idle:.1f}d"
+    if idle >= opts.idle_days:
+        return True, f"idle {idle:.0f}d"
+    return False, f"{'merged' if merged else 'not merged'}, idle {idle:.1f}d"
+
+
+def orca(*args):
+    r = run(os.environ.get("ORCA_CLI_COMMAND", "orca"), *args, "--json")
+    try:
+        return json.loads(r.stdout)["result"]
+    except (ValueError, KeyError):
+        sys.exit(f"error: orca {' '.join(args)}: {(r.stderr or r.stdout).strip()}")
+
+
+def remove(repo, path, managed):
+    # Neither form is forced, so Orca and git repeat their own checks. Branches stay.
+    if path in managed:
+        r = run(os.environ.get("ORCA_CLI_COMMAND", "orca"), "worktree", "rm",
+                "--worktree", "path:" + path, "--json", timeout=600)
+    else:
+        r = run("git", "-C", repo, "worktree", "remove", path, timeout=600)
+    return None if r.returncode == 0 else (r.stderr or r.stdout).strip()
+
+
+def clean(opts):
+    managed, pinned = set(), set()
+    if opts.repo:
+        repos = [os.path.realpath(r) for r in opts.repo]
+    else:
+        repos = [r["path"] for r in orca("repo", "list")["repos"] if r.get("kind") == "git"]
+    if not opts.no_orca:
+        for w in orca("worktree", "list", "--limit", "10000")["worktrees"]:
+            managed.add(w["path"])
+            if w.get("isPinned"):
+                pinned.add(w["path"])
+    processes = process_paths()
+    failed = False
+    with ThreadPoolExecutor(8) as pool:
+        for repo in repos:
+            linked = worktrees(repo)[1:]
+            if not linked:
+                continue
+            base, heads = base_ref(repo), merged_pr_heads(repo)
+            verdicts = list(pool.map(
+                lambda w: judge(w, base, heads, processes, pinned, opts), linked))
+            print(f"\n{repo}")
+            for wt, (go, reason) in zip(linked, verdicts):
+                path = wt["worktree"]
+                if go and opts.apply:
+                    # Things may have changed since the scan.
+                    go, reason = judge(wt | {"HEAD": out(path, "rev-parse", "HEAD") or ""},
+                                       base, heads, process_paths(), pinned, opts)
+                if not go:
+                    print(f"  keep    {path}  ({reason})")
+                elif not opts.apply:
+                    print(f"  would remove  {path}  ({reason})")
+                else:
+                    error = remove(repo, path, managed)
+                    failed |= bool(error)
+                    print(f"  {'FAILED ' if error else 'removed'} {path}  ({error or reason})")
+    if not opts.apply:
+        print("\nDry run. Add --apply to remove.")
+    return int(failed)
+
+
+# ---------------------------------------------------------------- dependencies
+
+def clone_node_modules(directory):
+    """Copy-on-write clone of node_modules from a checkout with the same lockfile."""
+    top = out(directory, "rev-parse", "--show-toplevel")
+    target = directory / "node_modules"
+    if not top or target.exists():
+        return None
+    lock = (directory / "package-lock.json").read_bytes()
+    for wt in worktrees(directory):  # main checkout first
+        source = Path(wt["worktree"]) / directory.relative_to(top)
+        try:
+            # npm writes .package-lock.json last, so it marks a finished install.
+            if (source == directory or (source / "package-lock.json").read_bytes() != lock
+                    or not (source / "node_modules/.package-lock.json").is_file()):
+                continue
+        except OSError:
+            continue
+        # -c is macOS clonefile; elsewhere cp rejects it and npm installs normally.
+        if run("cp", "-cRp", str(source / "node_modules"), str(target), timeout=600).returncode == 0:
+            return source
+        shutil.rmtree(target, ignore_errors=True)
+    return None
+
+
+def dep_commands(directory):
+    has = lambda name: (directory / name).is_file()
+    commands = []
+    if has("pnpm-lock.yaml"):
+        commands.append(["pnpm", "install", "--frozen-lockfile", "--prefer-offline"])
+    elif has("package-lock.json"):
+        # Converting an npm project to pnpm is the project's decision, not ours.
+        commands.append(["npm", "install", "--prefer-offline", "--no-audit", "--no-fund"])
+    if has("uv.lock"):
+        commands.append(["uv", "sync", "--frozen"])
+    elif has("requirements.txt"):
+        commands.append(["uv", "venv", "--allow-existing"])
+        commands.append(["uv", "pip", "install", "-r", "requirements.txt"])
+    return commands
+
+
+def deps(opts):
+    for name in opts.dirs or ["."]:
+        directory = Path(name).resolve()
+        commands = dep_commands(directory)
+        if not commands:
+            print(f"{directory}: no supported lockfile, nothing to do")
+        for cmd in commands:
+            if opts.dry_run:
+                print(f"{directory}: {' '.join(cmd)}")
+                continue
+            source = clone_node_modules(directory) if cmd[0] == "npm" else None
+            if source:
+                print(f"{directory}: cloned node_modules from {source}")
+            print(f"{directory}: {' '.join(cmd)}", flush=True)
+            code = subprocess.run(cmd, cwd=directory).returncode
+            if code:
+                return code
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(required=True)
+    d = sub.add_parser("deps", help="install dependencies using shared caches")
+    d.add_argument("dirs", nargs="*")
+    d.add_argument("--dry-run", action="store_true")
+    d.set_defaults(func=deps)
+    c = sub.add_parser("clean", help="find and remove unused worktrees")
+    c.add_argument("--apply", action="store_true", help="actually remove (default: dry run)")
+    c.add_argument("--merged-days", type=float, default=1, help="idle days before a merged worktree goes")
+    c.add_argument("--idle-days", type=float, default=30, help="idle days before any worktree goes")
+    c.add_argument("--repo", action="append", help="only this repo (repeatable; default: all Orca repos)")
+    c.add_argument("--no-orca", action="store_true", help=argparse.SUPPRESS)
+    c.set_defaults(func=clean)
+    opts = p.parse_args()
+    return opts.func(opts)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
