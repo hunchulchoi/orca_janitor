@@ -1,0 +1,64 @@
+{
+  "manifestVersion": 2,
+  "id": "worktree-janitor",
+  "name": "Worktree Janitor",
+  "version": "0.1.0",
+  "description": "Removes old and unused worktrees safely and installs dependencies in new ones from shared caches.",
+  "engines": { "orca": ">=1.4.248" },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "janitor",
+        "title": "Worktree Janitor",
+        "icon": "layers",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [{ "id": "scan", "title": "Worktree Janitor: 정리 대상 검사" }],
+    "statusBarItems": [
+      { "id": "status", "text": "Janitor", "icon": "layers", "tooltip": "정리 대상 검사", "command": "scan" }
+    ],
+    "events": [{ "on": "workspace.created" }],
+    "settings": [
+      {
+        "key": "autoClean",
+        "title": "매일 자동 정리",
+        "description": "하루 한 번, 아래 기준에 맞는 worktree를 확인 없이 삭제합니다. 브랜치는 남습니다.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "mergedDays",
+        "title": "merge된 worktree 유예 (일)",
+        "type": "number",
+        "default": 1,
+        "minimum": 0
+      },
+      {
+        "key": "idleDays",
+        "title": "미사용 worktree 유예 (일)",
+        "description": "merge되지 않았어도 이 기간 동안 쓰지 않으면 대상이 됩니다.",
+        "type": "number",
+        "default": 30,
+        "minimum": 1
+      },
+      {
+        "key": "autoDeps",
+        "title": "새 worktree에 의존성 자동 설치",
+        "description": "Setup script가 없는 프로젝트에만, 공용 캐시를 써서 설치합니다. 패키지의 설치 스크립트가 실행될 수 있습니다.",
+        "type": "boolean",
+        "default": true
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "storage:own" },
+    { "kind": "settings:own" },
+    { "kind": "workspace:read" },
+    { "kind": "notifications:show" }
+  ]
+}

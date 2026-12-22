@@ -1,3 +1,4 @@
+import json
 import subprocess
 import sys
 import tempfile
@@ -78,6 +79,14 @@ class Clean(unittest.TestCase):
         self.assertTrue(w.exists())
         self.clean("--idle-days", "0", "--apply")
         self.assertFalse(w.exists())
+
+    def test_only_limits_removal_and_json_reports_it(self):
+        a, b = self.tree("a"), self.tree("b")
+        result = json.loads(self.clean("--merged-days", "0", "--apply", "--json", "--only", str(a)))
+        self.assertEqual({i["path"]: i["action"] for i in result["items"]},
+                         {str(a): "removed", str(b): "keep"})
+        self.assertFalse(a.exists())
+        self.assertTrue(b.exists())
 
     def assertKept(self, w, reason):
         self.assertIn(reason, self.clean("--merged-days", "0", "--idle-days", "0", "--apply"))

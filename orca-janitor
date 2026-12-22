@@ -191,6 +191,8 @@ def clean(opts):
                 pinned.add(w["path"])
     processes = process_paths()
     failed = False
+    items = []
+    say = (lambda *_: None) if opts.json else print
     with ThreadPoolExecutor(8) as pool:
         for repo in repos:
             linked = worktrees(repo)[1:]
@@ -199,21 +201,27 @@ def clean(opts):
             base, heads = base_ref(repo), merged_pr_heads(repo)
             verdicts = list(pool.map(
                 lambda w: judge(w, base, heads, processes, pinned, opts), linked))
-            print(f"\n{repo}")
+            say(f"\n{repo}")
             for wt, (go, reason) in zip(linked, verdicts):
                 path = wt["worktree"]
+                if go and opts.only and path not in opts.only:
+                    go, reason = False, "not selected"
                 if go and opts.apply:
                     # Things may have changed since the scan.
                     go, reason = judge(wt | {"HEAD": out(path, "rev-parse", "HEAD") or ""},
                                        base, heads, process_paths(), pinned, opts)
-                if not go:
-                    print(f"  keep    {path}  ({reason})")
-                elif not opts.apply:
-                    print(f"  would remove  {path}  ({reason})")
-                else:
+                action = "keep"
+                if go and not opts.apply:
+                    action = "would remove"
+                elif go:
                     error = remove(repo, path, managed)
+                    action, reason = ("failed", error) if error else ("removed", reason)
                     failed |= bool(error)
-                    print(f"  {'FAILED ' if error else 'removed'} {path}  ({error or reason})")
+                say(f"  {action:<7} {path}  ({reason})")
+                items.append({"repo": repo, "path": path, "action": action, "reason": reason})
+    if opts.json:
+        print(json.dumps({"items": items}, ensure_ascii=False))
+        return 0  # failures are in the items
     if not opts.apply:
         print("\nDry run. Add --apply to remove.")
     return int(failed)
@@ -260,8 +268,24 @@ def dep_commands(directory):
     return commands
 
 
+def has_setup(directory):
+    """Whether Orca already runs a setup script for new worktrees of this repo."""
+    trees = worktrees(directory)
+    if not trees or (directory / "orca.yaml").is_file():
+        return True
+    main = os.path.realpath(trees[0]["worktree"])
+    for repo in orca("repo", "list")["repos"]:
+        if os.path.realpath(repo["path"]) == main:
+            hooks = repo.get("hookSettings") or {}
+            return bool((hooks.get("scripts") or {}).get("setup", "").strip())
+    return True  # unknown repo: leave it alone
+
+
 def deps(opts):
     for name in opts.dirs or ["."]:
+        if opts.unless_setup and has_setup(Path(name).resolve()):
+            print(f"{name}: the project has its own setup, nothing to do")
+            continue
         directory = Path(name).resolve()
         commands = dep_commands(directory)
         if not commands:
@@ -286,12 +310,16 @@ def main():
     d = sub.add_parser("deps", help="install dependencies using shared caches")
     d.add_argument("dirs", nargs="*")
     d.add_argument("--dry-run", action="store_true")
+    d.add_argument("--unless-setup", action="store_true",
+                   help="skip projects that have a setup script in Orca or an orca.yaml")
     d.set_defaults(func=deps)
     c = sub.add_parser("clean", help="find and remove unused worktrees")
     c.add_argument("--apply", action="store_true", help="actually remove (default: dry run)")
     c.add_argument("--merged-days", type=float, default=1, help="idle days before a merged worktree goes")
     c.add_argument("--idle-days", type=float, default=30, help="idle days before any worktree goes")
     c.add_argument("--repo", action="append", help="only this repo (repeatable; default: all Orca repos)")
+    c.add_argument("--only", action="append", help="remove only this path (repeatable)")
+    c.add_argument("--json", action="store_true", help="print the result as JSON")
     c.add_argument("--no-orca", action="store_true", help=argparse.SUPPRESS)
     c.set_defaults(func=clean)
     opts = p.parse_args()

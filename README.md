@@ -2,6 +2,22 @@
 
 Orca worktree용 의존성 캐시 설치 + 안전한 worktree 정리. Python 표준 라이브러리만 사용.
 
+## Orca plugin
+
+이 폴더는 Orca plugin(`worktree-janitor`)이기도 하다. CLI를 그대로 호출한다.
+
+```sh
+orca plugin dev load .                       # 요청 권한과 fingerprint 확인
+orca plugin dev load . --approve <fingerprint>
+```
+
+- 사이드바 패널: 검사, 확인 후 정리, 매일 자동 정리 스위치
+- 상태 표시줄: 정리 대상 개수
+- 매일 자동 정리: 기본 꺼짐. Orca가 켜져 있을 때만 동작
+- 새 worktree: Setup script도 `orca.yaml`도 없는 프로젝트면 `deps`를 자동 실행 (기본 켜짐)
+
+유예 기간과 자동 실행은 Settings → Plugins에서 바꾼다.
+
 ## 의존성 (`deps`)
 
 Orca 프로젝트 설정의 Setup script에 등록:
@@ -36,4 +52,6 @@ merge 후 1일, 또는 merge 여부와 무관하게 30일 미사용이면 삭제
 
 ```sh
 python3 tests/test_janitor.py
+orca plugin test .
+orca plugin check .
 ```
