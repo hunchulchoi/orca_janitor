@@ -7,9 +7,12 @@ Orca worktree용 의존성 캐시 설치 + 안전한 worktree 정리. Python 표
 이 폴더는 Orca plugin(`worktree-janitor`)이기도 하다. CLI를 그대로 호출한다.
 
 ```sh
-orca plugin dev load .                       # 요청 권한과 fingerprint 확인
-orca plugin dev load . --approve <fingerprint>
+orca plugin install hunchulchoi/orca_janitor                          # 요청 권한과 fingerprint 확인
+orca plugin install hunchulchoi/orca_janitor --approve <fingerprint>
 ```
+
+Python 3.9+, Git 2.38+ 필요 (macOS에서 확인). `gh`에 로그인되어 있으면 merge된 PR도 확인한다.
+개발할 때는 `orca plugin dev load .`을 쓴다.
 
 - 사이드바 패널: worktree별 디스크 사용량, 검사, 확인 후 정리, 골라서 삭제, 매일 자동 정리 스위치
 - 상태 표시줄: 정리 대상 개수
@@ -23,8 +26,8 @@ orca plugin dev load . --approve <fingerprint>
 Orca 프로젝트 설정의 Setup script에 등록:
 
 ```sh
-/Users/hunchulchoi/projects/workspace/orca/orca_janitor/orca-janitor deps            # 루트만
-/Users/hunchulchoi/projects/workspace/orca/orca_janitor/orca-janitor deps . backend  # 하위 폴더 포함
+/path/to/orca_janitor/orca-janitor deps            # 루트만
+/path/to/orca_janitor/orca-janitor deps . backend  # 하위 폴더 포함
 ```
 
 | 파일 | 동작 |
