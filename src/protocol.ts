@@ -2,8 +2,12 @@
 export type Item = {
   repo: string
   path: string
-  action: 'keep' | 'would remove' | 'removed' | 'failed'
+  action: 'main' | 'keep' | 'would remove' | 'removed' | 'failed'
   reason: string
+  /** Size on disk when checked; null when it could not be read. */
+  bytes: number | null
+  /** Passes the safety checks, so the person may remove it whatever its age. */
+  deletable: boolean
 }
 export type State = {
   busy: 'scan' | 'clean' | null
@@ -12,6 +16,15 @@ export type State = {
   /** Last start of the daily run, kept across restarts. */
   lastAuto: number | null
   error: string | null
+}
+
+export const totalBytes = (items: readonly Item[]): number =>
+  items.reduce((sum, item) => sum + (item.bytes ?? 0), 0)
+
+export function formatBytes(bytes: number | null): string {
+  if (bytes === null) return '?'
+  const mb = bytes / 1024 ** 2
+  return mb < 1000 ? `${Math.round(mb)}MB` : `${(mb / 1024).toFixed(1)}GB`
 }
 
 declare module 'orca' {

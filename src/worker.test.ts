@@ -10,7 +10,7 @@ const log = join(dir, 'log')
 process.env.JANITOR_CLI = join(dir, 'cli.py')
 writeFileSync(process.env.JANITOR_CLI, `import sys, json
 open(${JSON.stringify(log)}, "a").write(json.dumps(sys.argv[1:]) + "\\n")
-print(json.dumps({"items": [{"repo": "/r", "path": "/r/a", "reason": "merged",
+print(json.dumps({"items": [{"repo": "/r", "path": "/r/a", "reason": "merged", "bytes": 2147483648, "deletable": True,
   "action": "removed" if "--apply" in sys.argv else "would remove"}]}))
 `)
 const calls = () => readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l) as string[])

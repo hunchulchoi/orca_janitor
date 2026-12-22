@@ -84,9 +84,32 @@ class Clean(unittest.TestCase):
         a, b = self.tree("a"), self.tree("b")
         result = json.loads(self.clean("--merged-days", "0", "--apply", "--json", "--only", str(a)))
         self.assertEqual({i["path"]: i["action"] for i in result["items"]},
-                         {str(a): "removed", str(b): "keep"})
+                         {str(self.repo): "main", str(a): "removed", str(b): "would remove"})
         self.assertFalse(a.exists())
         self.assertTrue(b.exists())
+
+    def test_only_ignores_age_but_not_safety(self):
+        young, dirty = self.tree("young"), self.tree("dirty")
+        (dirty / "new").write_text("x")
+        items = {i["path"]: i for i in json.loads(self.clean("--json"))["items"]}
+        self.assertTrue(items[str(young)]["deletable"])
+        self.assertFalse(items[str(dirty)]["deletable"])
+        self.assertFalse(items[str(self.repo)]["deletable"])
+        result = json.loads(self.clean("--apply", "--json", "--only", str(young), "--only", str(dirty),
+                                       "--only", str(self.repo)))
+        actions = {i["path"]: i["action"] for i in result["items"]}
+        self.assertEqual(actions, {str(self.repo): "main", str(young): "removed", str(dirty): "failed"})
+        self.assertTrue(dirty.exists())
+        self.assertFalse(young.exists())
+
+    def test_reports_size_without_counting_nested_worktrees_twice(self):
+        inner = self.repo / "node_modules/inner"
+        sh(self.repo, "git", "worktree", "add", "-q", "-b", "inner", str(inner))
+        (inner / "node_modules").mkdir()
+        (inner / "node_modules/big").write_bytes(b"x" * 5_000_000)
+        size = {i["path"]: i["bytes"] for i in json.loads(self.clean("--json"))["items"]}
+        self.assertGreaterEqual(size[str(inner)], 5_000_000)
+        self.assertLess(size[str(self.repo)], 2_000_000)
 
     def assertKept(self, w, reason):
         self.assertIn(reason, self.clean("--merged-days", "0", "--idle-days", "0", "--apply"))

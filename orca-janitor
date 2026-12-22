@@ -130,34 +130,53 @@ def in_use(path, processes):
 
 
 def judge(wt, base, pr_heads, processes, pinned, opts):
-    """Return (remove?, reason)."""
+    """Return (verdict, reason): "remove", "young" (safe, but too recent) or "blocked"."""
     path, head = wt["worktree"], wt.get("HEAD", "")
     if "locked" in wt:
-        return False, "locked"
+        return "blocked", "locked"
     if path in pinned:
-        return False, "pinned in Orca"
+        return "blocked", "pinned in Orca"
     if "prunable" in wt or not os.path.isdir(path):
-        return False, "folder missing (git worktree prune)"
+        return "blocked", "folder missing (git worktree prune)"
     status = git(path, "status", "--porcelain", "-z", "--ignored")
     if status.returncode != 0:
-        return False, "git status failed"
+        return "blocked", "git status failed"
     if any(e and not e.startswith("!! ") for e in status.stdout.split("\0")):
-        return False, "uncommitted changes"
+        return "blocked", "uncommitted changes"
     keep = valuable_ignored(status.stdout)
     if keep:
-        return False, "local files: " + ", ".join(keep[:3])
+        return "blocked", "local files: " + ", ".join(keep[:3])
     if in_use(path, processes):
-        return False, "in use by a running process"
+        return "blocked", "in use by a running process"
     merged = is_merged(path, head, base, pr_heads)
     if "detached" in wt and not merged and out(path, "rev-list", "-n1", head, "--not",
                                                "--branches", "--remotes", "--tags") != "":
-        return False, "detached commits exist nowhere else"
+        return "blocked", "detached commits exist nowhere else"
     idle = (time.time() - last_used(path)) / DAY
     if merged and idle >= opts.merged_days:
-        return True, f"merged, idle {idle:.1f}d"
+        return "remove", f"merged, idle {idle:.1f}d"
     if idle >= opts.idle_days:
-        return True, f"idle {idle:.0f}d"
-    return False, f"{'merged' if merged else 'not merged'}, idle {idle:.1f}d"
+        return "remove", f"idle {idle:.0f}d"
+    return "young", f"{'merged' if merged else 'not merged'}, idle {idle:.1f}d"
+
+
+def disk_usage(path):
+    """Bytes on disk, or None. Blocks shared through APFS clones count in every worktree."""
+    r = run("du", "-sk", path, timeout=300)
+    try:
+        return int(r.stdout.split()[0]) * 1024  # du still totals when it cannot read a folder
+    except (IndexError, ValueError):
+        return None
+
+
+def human(size):
+    if size is None:
+        return "?"
+    for unit in ("KB", "MB"):
+        size /= 1024
+        if size < 1000:
+            return f"{size:.0f}{unit}"
+    return f"{size / 1024:.1f}GB"
 
 
 def orca(*args):
@@ -195,35 +214,48 @@ def clean(opts):
     say = (lambda *_: None) if opts.json else print
     with ThreadPoolExecutor(8) as pool:
         for repo in repos:
-            linked = worktrees(repo)[1:]
-            if not linked:
+            trees = worktrees(repo)
+            if not trees:
                 continue
+            main, linked = trees[0]["worktree"], trees[1:]
+            sizes = dict(zip([w["worktree"] for w in trees],
+                             pool.map(disk_usage, [w["worktree"] for w in trees])))
+            # Worktrees kept inside the main checkout are listed on their own.
+            if sizes[main] is not None:
+                sizes[main] -= sum(s or 0 for p, s in sizes.items() if p.startswith(main + "/"))
             base, heads = base_ref(repo), merged_pr_heads(repo)
             verdicts = list(pool.map(
                 lambda w: judge(w, base, heads, processes, pinned, opts), linked))
             say(f"\n{repo}")
-            for wt, (go, reason) in zip(linked, verdicts):
+            say(f"  {'main':<12} {human(sizes[main]):>7}  {main}")
+            items.append({"repo": repo, "path": main, "action": "main",
+                          "reason": "main checkout", "bytes": sizes[main], "deletable": False})
+            for wt, (verdict, reason) in zip(linked, verdicts):
                 path = wt["worktree"]
-                if go and opts.only and path not in opts.only:
-                    go, reason = False, "not selected"
-                if go and opts.apply:
+                action = "would remove" if verdict == "remove" else "keep"
+                # Naming a path replaces the age limits, never the safety checks.
+                chosen = path in opts.only if opts.only else verdict == "remove"
+                if opts.apply and chosen:
                     # Things may have changed since the scan.
-                    go, reason = judge(wt | {"HEAD": out(path, "rev-parse", "HEAD") or ""},
-                                       base, heads, process_paths(), pinned, opts)
-                action = "keep"
-                if go and not opts.apply:
-                    action = "would remove"
-                elif go:
-                    error = remove(repo, path, managed)
-                    action, reason = ("failed", error) if error else ("removed", reason)
-                    failed |= bool(error)
-                say(f"  {action:<7} {path}  ({reason})")
-                items.append({"repo": repo, "path": path, "action": action, "reason": reason})
+                    verdict, reason = judge(wt | {"HEAD": out(path, "rev-parse", "HEAD") or ""},
+                                            base, heads, process_paths(), pinned, opts)
+                    if verdict == "remove" or (opts.only and verdict == "young"):
+                        error = remove(repo, path, managed)
+                        action, reason = ("failed", error) if error else ("removed", reason)
+                    else:
+                        action = "failed" if opts.only else "keep"
+                    failed |= action == "failed"
+                say(f"  {action:<12} {human(sizes[path]):>7}  {path}  ({reason})")
+                items.append({"repo": repo, "path": path, "action": action, "reason": reason,
+                              "bytes": sizes[path], "deletable": verdict != "blocked"})
     if opts.json:
         print(json.dumps({"items": items}, ensure_ascii=False))
         return 0  # failures are in the items
+    total = lambda *actions: human(sum(i["bytes"] or 0 for i in items if i["action"] in actions))
+    print(f"\nTotal {total('main', 'keep', 'would remove', 'failed')}, "
+          + (f"removed {total('removed')}" if opts.apply else f"removable {total('would remove')}"))
     if not opts.apply:
-        print("\nDry run. Add --apply to remove.")
+        print("Dry run. Add --apply to remove.")
     return int(failed)
 
 
@@ -318,7 +350,7 @@ def main():
     c.add_argument("--merged-days", type=float, default=1, help="idle days before a merged worktree goes")
     c.add_argument("--idle-days", type=float, default=30, help="idle days before any worktree goes")
     c.add_argument("--repo", action="append", help="only this repo (repeatable; default: all Orca repos)")
-    c.add_argument("--only", action="append", help="remove only this path (repeatable)")
+    c.add_argument("--only", action="append", help="with --apply, remove exactly this path whatever its age (repeatable)")
     c.add_argument("--json", action="store_true", help="print the result as JSON")
     c.add_argument("--no-orca", action="store_true", help=argparse.SUPPRESS)
     c.set_defaults(func=clean)

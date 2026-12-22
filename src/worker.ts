@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { Item, State } from './protocol'
+import { formatBytes, totalBytes, type Item, type State } from './protocol'
 
 const DAY = 86_400_000
 const TICK = 10 * 60_000
@@ -36,12 +36,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   async function publish(): Promise<void> {
     orca.panels.post('janitor.changed', state)
-    const count = state.items.filter((item) => item.action === 'would remove').length
+    const targets = state.items.filter((item) => item.action === 'would remove')
+    const count = targets.length
+    const used = totalBytes(state.items.filter((item) => item.action !== 'removed'))
     await orca.host.call('statusBar.update', {
       id: 'status',
-      text: state.busy ? 'Janitor…' : count ? `Janitor ${count}` : 'Janitor',
+      text: state.busy ? 'Janitor…' : count ? `Janitor ${count} · ${formatBytes(totalBytes(targets))}` : 'Janitor',
       tone: state.error ? 'danger' : count ? 'warning' : 'neutral',
-      tooltip: state.error ?? (count ? `정리할 worktree ${count}개` : '정리할 worktree 없음')
+      tooltip: state.error ?? (state.scannedAt
+        ? `${count ? `정리할 worktree ${count}개` : '정리할 worktree 없음'} · 전체 ${formatBytes(used)}`
+        : '아직 검사하지 않음')
     }).catch((error: Error) => orca.log(`status bar: ${error.message}`))
     await orca.storage.set('state', state)
   }
@@ -82,10 +86,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (state.busy || (await orca.settings.get('autoClean')) !== true) return
     if (state.lastAuto && Date.now() - state.lastAuto < DAY) return
     state.lastAuto = Date.now()
-    const removed = (await run('clean')).filter((item) => item.action === 'removed').length
-    if (removed) {
+    const removed = (await run('clean')).filter((item) => item.action === 'removed')
+    if (removed.length) {
       await orca.host.call('notifications.show', {
-        title: 'Worktree Janitor', body: `안 쓰는 worktree ${removed}개를 정리했습니다.`
+        title: 'Worktree Janitor', body: `안 쓰는 worktree ${removed.length}개(${formatBytes(totalBytes(removed))})를 정리했습니다.`
       })
     }
   }

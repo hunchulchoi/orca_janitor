@@ -11,7 +11,7 @@ orca plugin dev load .                       # 요청 권한과 fingerprint 확�
 orca plugin dev load . --approve <fingerprint>
 ```
 
-- 사이드바 패널: 검사, 확인 후 정리, 매일 자동 정리 스위치
+- 사이드바 패널: worktree별 디스크 사용량, 검사, 확인 후 정리, 골라서 삭제, 매일 자동 정리 스위치
 - 상태 표시줄: 정리 대상 개수
 - 매일 자동 정리: 기본 꺼짐. Orca가 켜져 있을 때만 동작
 - 새 worktree: Setup script도 `orca.yaml`도 없는 프로젝트면 `deps`를 자동 실행 (기본 켜짐)
@@ -39,8 +39,11 @@ Orca 프로젝트 설정의 Setup script에 등록:
 ```sh
 ./orca-janitor clean                       # 미리보기 (삭제 안 함)
 ./orca-janitor clean --apply               # 삭제
+./orca-janitor clean --apply --only PATH   # 기간과 상관없이 이것만 삭제 (안전 검사는 유지)
 ./orca-janitor clean --merged-days 0.5 --idle-days 14 --repo PATH
 ```
+
+각 worktree의 디스크 사용량과 합계도 보여준다. APFS clone으로 공유하는 블록은 worktree마다 중복 집계된다.
 
 Orca에 등록된 모든 git repo의 worktree가 대상 (Orca 밖에서 만든 것 포함).
 merge 후 1일, 또는 merge 여부와 무관하게 30일 미사용이면 삭제한다. 브랜치는 남는다.
