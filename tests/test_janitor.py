@@ -40,7 +40,7 @@ class Clean(unittest.TestCase):
 
     def clean(self, *args):
         r = subprocess.run([sys.executable, TOOL, "clean", "--no-orca", "--repo", str(self.repo), *args],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return r.stdout
 
@@ -142,12 +142,29 @@ class Clean(unittest.TestCase):
 
     def test_keeps_in_use(self):
         w = self.tree("a")
-        p = subprocess.Popen(["sleep", "60"], cwd=w)
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], cwd=w)
         try:
             self.assertKept(w, "in use")
         finally:
             p.kill()
             p.wait()
+
+    def test_keeps_in_use_by_cmdline(self):
+        w = self.tree("a")
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", str(w)], cwd=self.root)
+        try:
+            self.assertKept(w, "in use")
+        finally:
+            p.kill()
+            p.wait()
+
+    def test_only_matches_posix_style_path(self):
+        a, b = self.tree("a"), self.tree("b")
+        result = json.loads(self.clean("--merged-days", "0", "--apply", "--json", "--only", a.as_posix()))
+        self.assertEqual({i["path"]: i["action"] for i in result["items"]},
+                         {str(self.repo): "main", str(a): "removed", str(b): "would remove"})
+        self.assertFalse(a.exists())
+        self.assertTrue(b.exists())
 
 
 class Deps(unittest.TestCase):
@@ -156,7 +173,8 @@ class Deps(unittest.TestCase):
             for n in names:
                 Path(d, n).write_text("")
             return subprocess.run([sys.executable, TOOL, "deps", "--dry-run", d],
-                                  capture_output=True, text=True, check=True).stdout
+                                  capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                  check=True).stdout
 
     def test_picks_package_manager(self):
         self.assertIn("pnpm install --frozen-lockfile", self.plan("pnpm-lock.yaml", "package-lock.json"))

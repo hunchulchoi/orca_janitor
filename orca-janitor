@@ -5,6 +5,7 @@
   orca-janitor clean [--apply]     list (or remove) old and unused worktrees
 """
 import argparse
+import ctypes
 import json
 import os
 import shutil
@@ -14,6 +15,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+IS_WIN = os.name == "nt"
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 # Never let a read-only scan rewrite a worktree's index.
 ENV = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
 DAY = 86400
@@ -24,9 +27,50 @@ REGENERABLE = {
 }
 
 
+def norm_path(path):
+    if IS_WIN and path.startswith("\\\\?\\"):
+        path = path[4:]
+    return os.path.normpath(path)
+
+
+def path_key(path):
+    return os.path.normcase(norm_path(path))
+
+
+def path_prefix(path):
+    key = path_key(path)
+    return key if key.endswith(os.sep) else key + os.sep
+
+
+def resolve_cmd(cmd):
+    if IS_WIN and cmd:
+        prog = cmd[0]
+        if os.sep in prog or "/" in prog or ":" in prog:
+            found = shutil.which(prog)
+            return (found, *cmd[1:]) if found else cmd
+        env_path = next((v for k, v in ENV.items() if k.upper() == "PATH"), "")
+        pathext = next((v for k, v in ENV.items() if k.upper() == "PATHEXT"), ".COM;.EXE;.BAT;.CMD")
+        exts = [e for e in pathext.split(os.pathsep) if e]
+        has_ext = os.path.splitext(prog)[1].lower() in {e.lower() for e in exts}
+        names = [prog] if has_ext else [prog + e for e in exts]
+        # Search PATH only (never os.curdir, which on Windows may contain Electron's Orca.exe).
+        for directory in env_path.split(os.pathsep):
+            directory = directory.strip().strip('"')
+            if not directory:
+                continue
+            for name in names:
+                candidate = os.path.join(directory, name)
+                if os.path.isfile(candidate):
+                    return (candidate, *cmd[1:])
+    return cmd
+
+
 def run(*cmd, timeout=60):
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, env=ENV, timeout=timeout)
+        return subprocess.run(
+            resolve_cmd(cmd), capture_output=True, text=True, encoding="utf-8", errors="replace",
+            env=ENV, timeout=timeout, creationflags=CREATE_NO_WINDOW,
+        )
     except (OSError, subprocess.TimeoutExpired) as e:
         return subprocess.CompletedProcess(cmd, 127, "", str(e))
 
@@ -49,6 +93,7 @@ def worktrees(repo):
     for block in r.stdout.split("\0\0"):
         fields = dict(l.partition(" ")[::2] for l in block.split("\0") if l)
         if "worktree" in fields:
+            fields["worktree"] = norm_path(fields["worktree"])
             result.append(fields)
     return result
 
@@ -69,8 +114,10 @@ def merged_pr_heads(repo):
         return set()
     try:
         r = subprocess.run(
-            ["gh", "pr", "list", "--state", "merged", "--limit", "500", "--json", "headRefOid"],
-            cwd=repo, capture_output=True, text=True, timeout=20)
+            resolve_cmd(["gh", "pr", "list", "--state", "merged", "--limit", "500", "--json", "headRefOid"]),
+            cwd=repo, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            env=ENV, timeout=20, creationflags=CREATE_NO_WINDOW,
+        )
         if r.returncode == 0:
             return {p["headRefOid"] for p in json.loads(r.stdout)}
         error = r.stderr.strip()
@@ -111,22 +158,195 @@ def valuable_ignored(status):
     return [p for p in paths if Path(p).name not in REGENERABLE and not p.endswith(".husky/_")]
 
 
+def _norm_cmd(cmd):
+    return cmd.replace("/", "\\").lower() if IS_WIN else cmd
+
+
+def _windows_process_paths():
+    """Working directories, executables and command lines of running processes on Windows."""
+    import ctypes.wintypes as wt
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
+
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    PROCESS_VM_READ = 0x0010
+    TH32CS_SNAPPROCESS = 0x00000002
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    ptr_size = ctypes.sizeof(ctypes.c_void_p)
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wt.DWORD), ("cntUsage", wt.DWORD), ("th32ProcessID", wt.DWORD),
+            ("th32DefaultHeapID", ctypes.c_void_p), ("th32ModuleID", wt.DWORD),
+            ("cntThreads", wt.DWORD), ("th32ParentProcessID", wt.DWORD),
+            ("pcPriClassBase", ctypes.c_long), ("dwFlags", wt.DWORD),
+            ("szExeFile", wt.WCHAR * 260),
+        ]
+
+    class PROCESS_BASIC_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("Reserved1", ctypes.c_void_p), ("PebBaseAddress", ctypes.c_void_p),
+            ("Reserved2", ctypes.c_void_p * 2), ("UniqueProcessId", ctypes.c_void_p),
+            ("Reserved3", ctypes.c_void_p),
+        ]
+
+    class UNICODE_STRING(ctypes.Structure):
+        _fields_ = [("Length", wt.USHORT), ("MaximumLength", wt.USHORT), ("Buffer", ctypes.c_void_p)]
+
+    class UNICODE_STRING32(ctypes.Structure):
+        _fields_ = [("Length", wt.USHORT), ("MaximumLength", wt.USHORT), ("Buffer", wt.ULONG)]
+
+    kernel32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+    kernel32.OpenProcess.restype = wt.HANDLE
+    kernel32.CloseHandle.argtypes = [wt.HANDLE]
+    kernel32.ReadProcessMemory.argtypes = [
+        wt.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
+    ]
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD),
+    ]
+    ntdll.NtQueryInformationProcess.argtypes = [
+        wt.HANDLE, wt.ULONG, ctypes.c_void_p, wt.ULONG, ctypes.POINTER(wt.ULONG),
+    ]
+
+    def read_mem(handle, addr, size):
+        if not addr or size <= 0:
+            return None
+        buf = ctypes.create_string_buffer(size)
+        read = ctypes.c_size_t(0)
+        if not kernel32.ReadProcessMemory(handle, addr, buf, size, ctypes.byref(read)) or read.value < size:
+            return None
+        return buf.raw
+
+    def read_ustr(handle, pp, offset, normalized, is32):
+        cls = UNICODE_STRING32 if is32 else UNICODE_STRING
+        raw = read_mem(handle, pp + offset, ctypes.sizeof(cls))
+        if not raw:
+            return None
+        us = cls.from_buffer_copy(raw)
+        if not us.Length or not us.Buffer:
+            return ""
+        buf_addr = us.Buffer if normalized else pp + us.Buffer
+        data = read_mem(handle, buf_addr, us.Length)
+        return data.decode("utf-16-le", errors="replace") if data else None
+
+    def read_peb_strings(handle, peb_addr, is32):
+        pp_raw = read_mem(handle, peb_addr + (0x10 if is32 else 0x20), 4 if is32 else 8)
+        if not pp_raw:
+            return None, None, None
+        pp = int.from_bytes(pp_raw, "little")
+        if not pp:
+            return None, None, None
+        flags_raw = read_mem(handle, pp + 0x08, 4)
+        normalized = bool(int.from_bytes(flags_raw, "little") & 1) if flags_raw else True
+        cwd = read_ustr(handle, pp, 0x24 if is32 else 0x38, normalized, is32)
+        img = read_ustr(handle, pp, 0x38 if is32 else 0x60, normalized, is32)
+        cmd = read_ustr(handle, pp, 0x40 if is32 else 0x70, normalized, is32)
+        return cwd, img, cmd
+
+    def query_image_path(handle):
+        size = wt.DWORD(32768)
+        buf = ctypes.create_unicode_buffer(size.value)
+        if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return buf.value
+        return None
+
+    snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == INVALID_HANDLE_VALUE:
+        sys.exit("error: cannot list running processes, so cannot tell which worktrees are in use")
+
+    names, commands = set(), []
+    own_pid = os.getpid()
+    own_args = [_norm_cmd(a) for a in sys.argv if a]
+    inspected = 0
+    try:
+        entry = PROCESSENTRY32W(dwSize=ctypes.sizeof(PROCESSENTRY32W))
+        ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            pid = entry.th32ProcessID
+            if pid and pid != own_pid:
+                handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, False, pid)
+                if handle:
+                    try:
+                        inspected += 1
+                        pbi = PROCESS_BASIC_INFORMATION()
+                        ret = wt.ULONG(0)
+                        got_img = False
+                        if (ntdll.NtQueryInformationProcess(
+                                handle, 0, ctypes.byref(pbi), ctypes.sizeof(pbi), ctypes.byref(ret)) == 0
+                                and pbi.PebBaseAddress):
+                            cwd, img, cmd = read_peb_strings(handle, pbi.PebBaseAddress, ptr_size == 4)
+                            if cwd:
+                                names.add(path_key(cwd))
+                            if img:
+                                names.add(path_key(img))
+                                got_img = True
+                            if cmd:
+                                norm = _norm_cmd(cmd)
+                                if not (own_args and all(a in norm for a in own_args)):
+                                    commands.append(norm)
+                        if ptr_size == 8:
+                            peb32 = ctypes.c_void_p(0)
+                            if (ntdll.NtQueryInformationProcess(
+                                    handle, 26, ctypes.byref(peb32), ctypes.sizeof(peb32), ctypes.byref(ret)) == 0
+                                    and peb32.value):
+                                cwd32, img32, cmd32 = read_peb_strings(handle, peb32.value, True)
+                                if cwd32:
+                                    names.add(path_key(cwd32))
+                                if img32:
+                                    names.add(path_key(img32))
+                                    got_img = True
+                                if cmd32:
+                                    norm = _norm_cmd(cmd32)
+                                    if not (own_args and all(a in norm for a in own_args)):
+                                        commands.append(norm)
+                        if not got_img:
+                            img = query_image_path(handle)
+                            if img:
+                                names.add(path_key(img))
+                    finally:
+                        kernel32.CloseHandle(handle)
+                else:
+                    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+                    if handle:
+                        try:
+                            inspected += 1
+                            img = query_image_path(handle)
+                            if img:
+                                names.add(path_key(img))
+                        finally:
+                            kernel32.CloseHandle(handle)
+            ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snap)
+
+    if inspected == 0:
+        sys.exit("error: cannot list running processes, so cannot tell which worktrees are in use")
+    return names, commands
+
+
 def process_paths():
     """Working directories, executables and arguments of running processes."""
+    if IS_WIN:
+        return _windows_process_paths()
     r = run("lsof", "-w", "-d", "cwd,txt", "-Fn")
     ps = run("ps", "-axo", "command=")
     if not r.stdout or ps.returncode != 0:
         sys.exit("error: cannot list running processes, so cannot tell which worktrees are in use")
-    names = {l[1:] for l in r.stdout.splitlines() if l.startswith("n/")}
+    names = {path_key(l[1:]) for l in r.stdout.splitlines() if l.startswith("n/")}
     own = " ".join(sys.argv)
     return names, [l for l in ps.stdout.splitlines() if own not in l]
 
 
 def in_use(path, processes):
     names, commands = processes
-    prefix = path + "/"
-    return (any(n == path or n.startswith(prefix) for n in names)
-            or any(prefix in c or c.endswith(path) or path + " " in c for c in commands))
+    key = path_key(path)
+    prefix = path_prefix(path)
+    return (any(n == key or n.startswith(prefix) for n in names)
+            or any(prefix in c or c.endswith(key)
+                   or key + " " in c or key + '"' in c or key + "'" in c
+                   for c in commands))
 
 
 def judge(wt, base, pr_heads, processes, pinned, opts):
@@ -134,7 +354,7 @@ def judge(wt, base, pr_heads, processes, pinned, opts):
     path, head = wt["worktree"], wt.get("HEAD", "")
     if "locked" in wt:
         return "blocked", "locked"
-    if path in pinned:
+    if path_key(path) in pinned:
         return "blocked", "pinned in Orca"
     if "prunable" in wt or not os.path.isdir(path):
         return "blocked", "folder missing (git worktree prune)"
@@ -160,13 +380,65 @@ def judge(wt, base, pr_heads, processes, pinned, opts):
     return "young", f"{'merged' if merged else 'not merged'}, idle {idle:.1f}d"
 
 
+def _win_long_path(path):
+    p = os.path.abspath(path)
+    if p.startswith("\\\\?\\"):
+        return p
+    if p.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + p[2:]
+    return "\\\\?\\" + p
+
+
+def _is_link_or_junction(entry):
+    if entry.is_symlink():
+        return True
+    if IS_WIN:
+        if hasattr(entry, "is_junction") and entry.is_junction():
+            return True
+        try:
+            tag = getattr(entry.stat(follow_symlinks=False), "st_reparse_tag", 0)
+            if tag in (0xA0000003, 0xA000000C):  # NTFS junction / symlink
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def dir_size(path):
+    """Total size in bytes via os.scandir, skipping symlinks/junctions and unreadable entries."""
+    root = _win_long_path(path) if IS_WIN else path
+    if not os.path.exists(root):
+        return None
+    total = 0
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    try:
+                        if _is_link_or_junction(entry):
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        else:
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    return total
+
+
 def disk_usage(path):
     """Bytes on disk, or None. Blocks shared through APFS clones count in every worktree."""
+    if IS_WIN:
+        return dir_size(path)
     r = run("du", "-sk", path, timeout=300)
     try:
         return int(r.stdout.split()[0]) * 1024  # du still totals when it cannot read a folder
     except (IndexError, ValueError):
-        return None
+        return dir_size(path) if r.returncode == 127 else None
 
 
 def human(size):
@@ -189,25 +461,28 @@ def orca(*args):
 
 def remove(repo, path, managed):
     # Neither form is forced, so Orca and git repeat their own checks. Branches stay.
-    if path in managed:
+    key = path_key(path)
+    if key in managed:
         r = run(os.environ.get("ORCA_CLI_COMMAND", "orca"), "worktree", "rm",
-                "--worktree", "path:" + path, "--json", timeout=600)
+                "--worktree", "path:" + managed[key], "--json", timeout=600)
     else:
         r = run("git", "-C", repo, "worktree", "remove", path, timeout=600)
     return None if r.returncode == 0 else (r.stderr or r.stdout).strip()
 
 
 def clean(opts):
-    managed, pinned = set(), set()
+    managed, pinned = {}, set()
     if opts.repo:
         repos = [os.path.realpath(r) for r in opts.repo]
     else:
-        repos = [r["path"] for r in orca("repo", "list")["repos"] if r.get("kind") == "git"]
+        repos = [norm_path(r["path"]) for r in orca("repo", "list")["repos"] if r.get("kind") == "git"]
     if not opts.no_orca:
         for w in orca("worktree", "list", "--limit", "10000")["worktrees"]:
-            managed.add(w["path"])
+            key = path_key(w["path"])
+            managed[key] = w["path"]
             if w.get("isPinned"):
-                pinned.add(w["path"])
+                pinned.add(key)
+    only = {path_key(p) for p in (opts.only or ())}
     processes = process_paths()
     failed = False
     items = []
@@ -222,7 +497,11 @@ def clean(opts):
                              pool.map(disk_usage, [w["worktree"] for w in trees])))
             # Worktrees kept inside the main checkout are listed on their own.
             if sizes[main] is not None:
-                sizes[main] -= sum(s or 0 for p, s in sizes.items() if p.startswith(main + "/"))
+                main_key, main_prefix = path_key(main), path_prefix(main)
+                sizes[main] -= sum(
+                    s or 0 for p, s in sizes.items()
+                    if path_key(p).startswith(main_prefix) and path_key(p) != main_key
+                )
             base, heads = base_ref(repo), merged_pr_heads(repo)
             verdicts = list(pool.map(
                 lambda w: judge(w, base, heads, processes, pinned, opts), linked))
@@ -234,16 +513,16 @@ def clean(opts):
                 path = wt["worktree"]
                 action = "would remove" if verdict == "remove" else "keep"
                 # Naming a path replaces the age limits, never the safety checks.
-                chosen = path in opts.only if opts.only else verdict == "remove"
+                chosen = path_key(path) in only if only else verdict == "remove"
                 if opts.apply and chosen:
                     # Things may have changed since the scan.
                     verdict, reason = judge(wt | {"HEAD": out(path, "rev-parse", "HEAD") or ""},
                                             base, heads, process_paths(), pinned, opts)
-                    if verdict == "remove" or (opts.only and verdict == "young"):
+                    if verdict == "remove" or (only and verdict == "young"):
                         error = remove(repo, path, managed)
                         action, reason = ("failed", error) if error else ("removed", reason)
                     else:
-                        action = "failed" if opts.only else "keep"
+                        action = "failed" if only else "keep"
                     failed |= action == "failed"
                 say(f"  {action:<12} {human(sizes[path]):>7}  {path}  ({reason})")
                 items.append({"repo": repo, "path": path, "action": action, "reason": reason,
@@ -263,13 +542,16 @@ def clean(opts):
 
 def clone_node_modules(directory):
     """Copy-on-write clone of node_modules from a checkout with the same lockfile."""
+    if IS_WIN:
+        return None
     top = out(directory, "rev-parse", "--show-toplevel")
     target = directory / "node_modules"
     if not top or target.exists():
         return None
+    rel = directory.relative_to(Path(top).resolve())
     lock = (directory / "package-lock.json").read_bytes()
     for wt in worktrees(directory):  # main checkout first
-        source = Path(wt["worktree"]) / directory.relative_to(top)
+        source = Path(wt["worktree"]) / rel
         try:
             # npm writes .package-lock.json last, so it marks a finished install.
             if (source == directory or (source / "package-lock.json").read_bytes() != lock
@@ -305,9 +587,9 @@ def has_setup(directory):
     trees = worktrees(directory)
     if not trees or (directory / "orca.yaml").is_file():
         return True
-    main = os.path.realpath(trees[0]["worktree"])
+    main = path_key(os.path.realpath(trees[0]["worktree"]))
     for repo in orca("repo", "list")["repos"]:
-        if os.path.realpath(repo["path"]) == main:
+        if path_key(os.path.realpath(repo["path"])) == main:
             hooks = repo.get("hookSettings") or {}
             return bool((hooks.get("scripts") or {}).get("setup", "").strip())
     return True  # unknown repo: leave it alone
@@ -330,13 +612,17 @@ def deps(opts):
             if source:
                 print(f"{directory}: cloned node_modules from {source}")
             print(f"{directory}: {' '.join(cmd)}", flush=True)
-            code = subprocess.run(cmd, cwd=directory).returncode
+            code = subprocess.run(resolve_cmd(cmd), cwd=directory).returncode
             if code:
                 return code
     return 0
 
 
 def main():
+    if IS_WIN:
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8", errors="replace")
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(required=True)
     d = sub.add_parser("deps", help="install dependencies using shared caches")

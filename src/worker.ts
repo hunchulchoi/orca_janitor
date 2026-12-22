@@ -1,32 +1,115 @@
 // Runs the orca-janitor CLI at the plugin root. The status bar item keeps this worker alive while
 // the plugin is enabled, so the daily run needs no launchd or cron entry.
 import { execFile } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
+import { delimiter, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { formatBytes, totalBytes, type Item, type State } from './protocol'
 
 const DAY = 86_400_000
 const TICK = 10 * 60_000
+const IS_WIN = process.platform === 'win32'
 
 let timer: ReturnType<typeof setInterval> | undefined
+let pythonCommand: Promise<{ cmd: string; prefix: string[] }> | undefined
 
-function runCli(args: string[], timeout: number): Promise<string> {
-  const script = process.env.JANITOR_CLI ?? fileURLToPath(new URL('../orca-janitor', import.meta.url))
+function buildEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {}
+  let pathKey = 'PATH'
+  const pathParts: string[] = []
+  for (const [key, value] of Object.entries(process.env)) {
+    if (key === 'ELECTRON_RUN_AS_NODE' || value === undefined) continue
+    if (IS_WIN ? key.toUpperCase() === 'PATH' : key === 'PATH') {
+      pathKey = key
+      pathParts.push(value)
+    } else {
+      env[key] = value
+    }
+  }
   // Apps started from the Dock get a minimal PATH.
-  const path = [
-    process.env.PATH, '/opt/homebrew/bin', '/usr/local/bin', `${homedir()}/.local/bin`, '/usr/bin', '/bin'
-  ].filter(Boolean).join(':')
-  const { ELECTRON_RUN_AS_NODE: _, ...env } = process.env
-  return new Promise((resolve, reject) => {
+  const winOrcaBin = join(dirname(process.execPath), 'resources', 'bin')
+  const extras = IS_WIN
+    ? [existsSync(join(winOrcaBin, 'orca.exe')) ? winOrcaBin : '', join(homedir(), '.local', 'bin')]
+    : ['/opt/homebrew/bin', '/usr/local/bin', join(homedir(), '.local', 'bin'), '/usr/bin', '/bin']
+  env[pathKey] = [...pathParts, ...extras].filter(Boolean).join(delimiter)
+  if (IS_WIN) {
+    env.PYTHONUTF8 = '1'
+    env.PYTHONIOENCODING = 'utf-8'
+  }
+  return env
+}
+
+function getPathValue(env: NodeJS.ProcessEnv): string {
+  for (const [key, value] of Object.entries(env)) {
+    if (value && (IS_WIN ? key.toUpperCase() === 'PATH' : key === 'PATH')) return value
+  }
+  return ''
+}
+
+function probePython(
+  candidate: { cmd: string; prefix: string[] },
+  env: NodeJS.ProcessEnv
+): Promise<boolean> {
+  return new Promise((resolveProbe) => {
     execFile(
-      'python3', [script, ...args],
-      { env: { ...env, PATH: path }, timeout, maxBuffer: 16 * 1024 * 1024 },
-      (error, stdout, stderr) =>
-        error ? reject(new Error(stderr.trim().slice(-2000) || error.message)) : resolve(stdout)
+      candidate.cmd,
+      [...candidate.prefix, '-c', 'import sys; print(sys.version_info[0])'],
+      { env, timeout: 5000, windowsHide: true },
+      (error, stdout) => resolveProbe(!error && stdout.trim() === '3')
     )
   })
 }
+
+async function resolvePython(env: NodeJS.ProcessEnv): Promise<{ cmd: string; prefix: string[] }> {
+  if (!IS_WIN) return { cmd: 'python3', prefix: [] }
+  const seen = new Set<string>()
+  const candidates: Array<{ cmd: string; prefix: string[] }> = []
+  const add = (cmd: string, prefix: string[] = []) => {
+    const key = `${cmd.toLowerCase()}\0${prefix.join('\0')}`
+    if (seen.has(key)) return
+    seen.add(key)
+    candidates.push({ cmd, prefix })
+  }
+  // Prefer real executables on PATH over the Microsoft Store WindowsApps stub.
+  const dirs = getPathValue(env).split(delimiter).map((d) => d.trim().replace(/^"|"$/g, '')).filter(Boolean)
+  for (const dir of dirs) {
+    if (dir.toLowerCase().replace(/\//g, '\\').replace(/\\+$/, '').endsWith('\\microsoft\\windowsapps')) continue
+    for (const exe of ['python3.exe', 'python.exe']) {
+      const full = join(dir, exe)
+      if (existsSync(full)) add(full)
+    }
+  }
+  add('python')
+  add('py', ['-3'])
+  add('python3')
+  for (const candidate of candidates) {
+    if (await probePython(candidate, env)) return candidate
+  }
+  throw new Error('Python 3을 찾을 수 없습니다 (python, py -3, python3 실행 실패).')
+}
+
+async function runCli(args: string[], timeout: number): Promise<string> {
+  const script = process.env.JANITOR_CLI ?? fileURLToPath(new URL('../orca-janitor', import.meta.url))
+  const env = buildEnv()
+  pythonCommand ??= resolvePython(env).catch((error) => {
+    pythonCommand = undefined
+    throw error
+  })
+  const { cmd, prefix } = await pythonCommand
+  return new Promise((resolveRun, reject) => {
+    execFile(
+      cmd, [...prefix, script, ...args],
+      { env, cwd: homedir(), timeout, maxBuffer: 16 * 1024 * 1024, windowsHide: true },
+      (error, stdout, stderr) =>
+        error ? reject(new Error(stderr.trim().slice(-2000) || error.message)) : resolveRun(stdout)
+    )
+  })
+}
+
+const samePath = (a: string, b: string): boolean =>
+  IS_WIN ? resolve(a).toLowerCase() === resolve(b).toLowerCase() : a === b
 
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const saved = (await orca.storage.get('state')) as State | null
@@ -43,9 +126,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       id: 'status',
       text: state.busy ? 'Janitor…' : count ? `Janitor ${count} · ${formatBytes(totalBytes(targets))}` : 'Janitor',
       tone: state.error ? 'danger' : count ? 'warning' : 'neutral',
-      tooltip: state.error ?? (state.scannedAt
+      tooltip: (state.error ?? (state.scannedAt
         ? `${count ? `정리할 worktree ${count}개` : '정리할 worktree 없음'} · 전체 ${formatBytes(used)}`
-        : '아직 검사하지 않음')
+        : '아직 검사하지 않음')).slice(0, 256)
     }).catch((error: Error) => orca.log(`status bar: ${error.message}`))
     await orca.storage.set('state', state)
   }
@@ -114,7 +197,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   orca.events.on('workspace.created', async ({ kind, path }) => {
     if (kind !== 'worktree' || (await orca.settings.get('autoDeps')) === false) return
     const { workspaces } = await orca.host.call('workspace.list')
-    const workspace = workspaces.find((w) => w.path === path)
+    const workspace = workspaces.find((w) => samePath(w.path, path))
     if (!workspace || (workspace.hostId ?? 'local') !== 'local') return
     // Not awaited: an install can outlast the event.
     void runCli(['deps', '--unless-setup', path], 30 * 60_000).then(

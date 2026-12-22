@@ -28,7 +28,7 @@ async function clean(paths: string[]): Promise<void> {
   await plugin.request('janitor.clean', { paths })
 }
 
-const name = (path: string) => path.split('/').pop() ?? path
+const name = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path
 const size = (items: Item[]) => formatBytes(totalBytes(items))
 
 function Items({ items, label }: { items: Item[]; label: string }) {

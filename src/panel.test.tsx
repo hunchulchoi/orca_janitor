@@ -35,3 +35,19 @@ test('removes only after a second press, and only what was shown', async () => {
   assert.deepEqual(view.refusals, [])
   await view.unmount()
 })
+
+test('extracts worktree name from Windows backslash paths', async () => {
+  const state = {
+    busy: null, scannedAt: 1, lastAuto: null, error: null,
+    items: [item('C:\\projects\\workspace\\feat-win', 'would remove')]
+  }
+  const host = mockHost({
+    settings: { autoClean: false },
+    requests: { 'janitor.state': () => state as never }
+  })
+  const view = await mount(panel, { host })
+  const rendered = JSON.stringify(view.tree())
+  assert.ok(rendered.includes('"title":"feat-win"'))
+  assert.ok(rendered.includes('"name":"feat-win"'))
+  await view.unmount()
+})
