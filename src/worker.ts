@@ -6,7 +6,7 @@ import { homedir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { formatBytes, totalBytes, type Item, type State } from './protocol'
+import { formatBytes, LOCAL, totalBytes, type Host, type Item, type State } from './protocol'
 
 const DAY = 86_400_000
 const TICK = 10 * 60_000
@@ -113,12 +113,56 @@ const samePath = (a: string, b: string): boolean =>
 
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const saved = (await orca.storage.get('state')) as State | null
-  const state: State = saved
-    ? { ...saved, busy: null }
-    : { busy: null, items: [], scannedAt: null, lastAuto: null, error: null }
+  const fresh = (host: Host): State =>
+    ({ host, busy: null, items: [], scannedAt: null, lastAuto: null, error: null })
+  /** This machine: what the status bar and the daily run are about. */
+  const state: State = { ...fresh(LOCAL), ...saved, host: LOCAL, busy: null }
+  /** Last results of paired machines, by environment id. */
+  const paired = new Map<string, State>()
+  for (const old of ((await orca.storage.get('paired')) as State[] | null) ?? []) {
+    paired.set(old.host.id, { ...old, busy: null })
+  }
+  const hosts = new Map<string, Host>()
+  /** Unknown may only mean the machine is offline right now, so ask again after a while. */
+  const unknownSince = new Map<string, number>()
 
-  async function publish(): Promise<void> {
-    orca.panels.post('janitor.changed', state)
+  /** Asked here because Orca leaves the id of a paired machine's workspace out of what panels get. */
+  async function focusedHost(): Promise<Host> {
+    const context = await orca.host.call('workspace.readContext')
+    if (!context) return LOCAL
+    const unknown: Host = { kind: 'unknown', id: '', name: '' }
+    const { workspaceId } = context
+    if (!workspaceId) return unknown
+    const known = hosts.get(workspaceId)
+    if (known) return known
+    if (Date.now() - (unknownSince.get(workspaceId) ?? 0) < 60_000) return unknown
+    const { workspaces } = await orca.host.call('workspace.list')
+    const row = workspaces.find((w) => w.id === workspaceId)
+    const host: Host = row
+      ? { ...LOCAL, kind: (row.hostId ?? 'local') === 'local' ? 'local' : 'unsupported' }
+      : JSON.parse(await runCli(['host', workspaceId], 60_000))
+    if (host.kind === 'unknown') {
+      unknownSince.set(workspaceId, Date.now())
+      orca.log(`no machine for workspace ${workspaceId}`)
+    } else hosts.set(workspaceId, host)
+    return host
+  }
+
+  /** Null when nothing can run there. */
+  function stateOf(host: Host): State | null {
+    if (host.kind === 'local') return state
+    if (host.kind !== 'paired' || !host.id) return null
+    let found = paired.get(host.id)
+    if (!found) paired.set(host.id, found = fresh(host))
+    return found
+  }
+
+  async function publish(changed: State): Promise<void> {
+    orca.panels.post('janitor.changed', changed)
+    if (changed !== state) {
+      await orca.storage.set('paired', [...paired.values()])
+      return
+    }
     const targets = state.items.filter((item) => item.action === 'would remove')
     const count = targets.length
     const used = totalBytes(state.items.filter((item) => item.action !== 'removed'))
@@ -133,22 +177,23 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     await orca.storage.set('state', state)
   }
 
-  /** One run at a time. `only` limits removal to the paths the person confirmed. */
-  async function run(kind: 'scan' | 'clean', only?: string[]): Promise<Item[]> {
-    if (state.busy) return []
-    state.busy = kind
+  /** One run at a time per machine. `only` limits removal to the paths the person confirmed. */
+  async function run(on: State, kind: 'scan' | 'clean', only?: string[]): Promise<Item[]> {
+    if (on.busy) return []
+    on.busy = kind
     try {
-      await publish()
+      await publish(on)
       const settings = await orca.settings.get()
       const args = [
         'clean', '--json',
         '--merged-days', String(settings.mergedDays ?? 1),
         '--idle-days', String(settings.idleDays ?? 30)
       ]
+      if (on.host.kind === 'paired') args.push('--on', on.host.id)
       if (kind === 'clean') args.push('--apply')
       for (const path of only ?? []) args.push('--only', path)
       const { items } = JSON.parse(await runCli(args, 60 * 60_000)) as { items: Item[] }
-      Object.assign(state, { items, scannedAt: Date.now(), error: null })
+      Object.assign(on, { items, scannedAt: Date.now(), error: null })
       for (const item of items) {
         if (item.action === 'removed' || item.action === 'failed') {
           orca.log(`${item.action} ${item.path} (${item.reason})`)
@@ -156,12 +201,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
       return items
     } catch (error) {
-      state.error = (error as Error).message
-      orca.log(state.error)
+      on.error = (error as Error).message
+      orca.log(on.error)
       return []
     } finally {
-      state.busy = null
-      await publish()
+      on.busy = null
+      await publish(on)
     }
   }
 
@@ -169,7 +214,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (state.busy || (await orca.settings.get('autoClean')) !== true) return
     if (state.lastAuto && Date.now() - state.lastAuto < DAY) return
     state.lastAuto = Date.now()
-    const removed = (await run('clean')).filter((item) => item.action === 'removed')
+    const removed = (await run(state, 'clean')).filter((item) => item.action === 'removed')
     if (removed.length) {
       await orca.host.call('notifications.show', {
         title: 'Worktree Janitor', body: `안 쓰는 worktree ${removed.length}개(${formatBytes(totalBytes(removed))})를 정리했습니다.`
@@ -178,19 +223,26 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   }
   const tick = () => void daily().catch((error: Error) => orca.log(error.message))
 
-  const start = (kind: 'scan' | 'clean', only?: string[]) => {
-    if (state.busy) return { started: false }
-    void run(kind, only).catch((error: Error) => orca.log(error.message))
+  const start = (host: Host, kind: 'scan' | 'clean', only?: string[]) => {
+    const on = stateOf(host)
+    if (!on || on.busy) return { started: false }
+    void run(on, kind, only).catch((error: Error) => orca.log(error.message))
     return { started: true }
   }
-  orca.panels.handle('janitor.state', () => state)
-  orca.panels.handle('janitor.scan', () => start('scan'))
+  orca.panels.handle('janitor.state', async () => {
+    const host = await focusedHost().catch((error: Error): Host => {
+      orca.log(error.message)
+      return { kind: 'unknown', id: '', name: '' }
+    })
+    return stateOf(host) ?? fresh(host)
+  })
+  orca.panels.handle('janitor.scan', ({ host }) => start(host, 'scan'))
   // An empty list must never mean "everything".
-  orca.panels.handle('janitor.clean', ({ paths }) =>
-    paths.length ? start('clean', paths) : { started: false })
+  orca.panels.handle('janitor.clean', ({ host, paths }) =>
+    paths.length ? start(host, 'clean', paths) : { started: false })
   orca.commands.register('scan', async () => {
     if (state.busy) return '이미 실행 중입니다.'
-    const items = await run('scan')
+    const items = await run(state, 'scan')
     return state.error ?? `정리할 worktree ${items.filter((i) => i.action === 'would remove').length}개`
   })
 

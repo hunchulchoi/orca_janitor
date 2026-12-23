@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -206,6 +207,95 @@ class Deps(unittest.TestCase):
             self.assertTrue((root / "b/node_modules/.package-lock.json").exists())
             (root / "c/package-lock.json").write_text('{"x":1}')
             self.assertIsNone(tool.clone_node_modules(root / "c"))
+
+
+FAKE_ORCA = """#!{python}
+import json, os, subprocess, sys
+args, root = sys.argv[1:], {root!r}
+with open(root + "/calls", "a") as f:
+    f.write(json.dumps(args) + "\\n")
+def answer(result):
+    print(json.dumps({{"ok": True, "result": result}})); sys.exit()
+on = "--environment" in args
+if args[:2] == ["repo", "list"]:
+    answer({{"repos": [{{"id": "far", "path": "/far", "kind": "git"}}] if on else [
+        {{"id": "near", "path": root + "/repo", "kind": "git"}},
+        {{"id": "ssh", "path": root + "/repo", "kind": "git", "connectionId": "box"}}]}})
+if args[:2] == ["environment", "list"]:
+    answer({{"environments": [{{"id": "env-1", "name": "mini", "hostPlatform": "darwin"}}]}})
+if args[:2] == ["worktree", "list"]:
+    answer({{"worktrees": [{{"id": "far::/far/wt", "path": "/far/wt", "isMainWorktree": False, "hostId": "local"}},
+                          {{"id": "far::/far", "path": "/far", "isMainWorktree": True, "hostId": "local"}}] if on else []}})
+if args[:2] == ["terminal", "create"]:
+    command = args[args.index("--command") + 1]
+    env = {{**os.environ, "HOME": root, "XDG_CONFIG_HOME": root + "/.config"}}
+    ran = subprocess.run(["sh", "-c", command], env=env, capture_output=True, text=True)
+    open(root + "/screen", "w").write("$" + command + "\\n" + ran.stdout + "$ ")
+    answer({{"terminal": {{"handle": "t1"}}}})
+if args[:2] == ["terminal", "read"]:
+    lines = open(root + "/screen").read().split("\\n")
+    start = int(args[args.index("--cursor") + 1]); end = start + 2  # pages, as a long result does
+    answer({{"terminal": {{"status": "running", "tail": lines[start:end], "limited": end < len(lines),
+                         "nextCursor": str(min(end, len(lines)))}}}})
+answer({{}})
+"""
+
+
+class Paired(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        orca = self.root / "orca"
+        orca.write_text(FAKE_ORCA.format(python=sys.executable, root=str(self.root)))
+        orca.chmod(0o755)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def install(self):
+        plugin = self.root / ".config/orca/plugins/x.worktree-janitor"
+        (plugin / "abc").mkdir(parents=True)
+        (plugin / "current").write_text("abc")
+        (plugin / "abc/orca-janitor").write_text(
+            "import json, sys\nprint('note: gh', file=sys.stderr)\n"
+            "print(json.dumps({'items': [], 'args': sys.argv[1:], 'name': '한글' * 500}, ensure_ascii=False))\n")
+
+    def run_tool(self, *args):
+        return subprocess.run([sys.executable, TOOL, *args], capture_output=True, text=True, encoding="utf-8",
+                              env={**os.environ, "ORCA_CLI_COMMAND": str(self.root / "orca")})
+
+    def calls(self):
+        return [json.loads(l) for l in (self.root / "calls").read_text().splitlines()]
+
+    def test_host_matches_only_an_exact_project(self):
+        kinds = {i: json.loads(self.run_tool("host", i).stdout) for i in ("near::/a", "ssh::/a", "far::/a", "no::/far")}
+        self.assertEqual([v["kind"] for v in kinds.values()], ["local", "unsupported", "paired", "unknown"])
+        self.assertEqual(kinds["far::/a"]["id"], "env-1")
+
+    def test_runs_there_and_closes_the_terminal(self):
+        self.install()
+        path = "/far/it's $HOME `x`; y"
+        r = self.run_tool("clean", "--on", "env-1", "--apply", "--only", path)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        result = json.loads(r.stdout)
+        self.assertEqual(result["args"][-3:], ["--apply", "--only", path])
+        self.assertEqual(result["name"], "한글" * 500)
+        create = next(c for c in self.calls() if c[:2] == ["terminal", "create"])
+        self.assertEqual(create[create.index("--worktree") + 1], "id:far::/far")
+        self.assertEqual(self.calls()[-1][:2], ["terminal", "close"])
+        self.assertTrue(all("--environment" in c for c in self.calls()))
+
+    def test_says_when_not_installed(self):
+        r = self.run_tool("clean", "--on", "env-1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not installed", r.stderr)
+        self.assertEqual(self.calls()[-1][:2], ["terminal", "close"])
+
+    def test_local_clean_skips_ssh_projects(self):
+        repo = self.root / "repo"
+        sh(self.root, "git", "init", "-qb", "main", str(repo))
+        r = self.run_tool("clean", "--json")
+        self.assertEqual(len(json.loads(r.stdout)["items"]), 1, r.stderr)
 
 
 if __name__ == "__main__":

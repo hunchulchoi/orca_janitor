@@ -3,11 +3,16 @@
 
   orca-janitor deps [DIR ...]      install dependencies from the shared caches
   orca-janitor clean [--apply]     list (or remove) old and unused worktrees
+  orca-janitor host ID             tell which machine an Orca workspace id belongs to
 """
 import argparse
+import base64
 import ctypes
+import gzip
 import json
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -459,6 +464,130 @@ def orca(*args):
         sys.exit(f"error: orca {' '.join(args)}: {(r.stderr or r.stdout).strip()}")
 
 
+def is_local(repo):
+    """False for a project on an SSH host or another Orca: its path means nothing on this disk."""
+    return not repo.get("connectionId") and repo.get("executionHostId") in (None, "", "local")
+
+
+def try_orca(*args, timeout=20):
+    """Like orca(), but (result, error) instead of exiting."""
+    r = run(os.environ.get("ORCA_CLI_COMMAND", "orca"), *args, "--json", timeout=timeout)
+    try:
+        answer = json.loads(r.stdout)
+        if answer.get("ok"):
+            return answer["result"], None
+        return None, (answer.get("error") or {}).get("message") or "unknown error"
+    except ValueError:
+        return None, (r.stderr or r.stdout).strip() or "no answer"
+
+
+# ------------------------------------------------------------ paired machines
+
+# Runs the janitor installed on the paired machine, so its own safety checks apply. The quotes in
+# JAN""BEGIN keep the echoed command line from looking like output.
+REMOTE = """
+for d in "$HOME/Library/Application Support/orca/plugins" "${XDG_CONFIG_HOME:-$HOME/.config}/orca/plugins"; do
+for p in "$d"/*.worktree-janitor; do
+if [ -f "$p/current" ]; then s="$p/$(cat "$p/current")/orca-janitor"; fi
+done; done
+if [ -f "$s" ]; then r=$(python3 "$s" ARGS 2>&1); c=$?; else r=; c=missing; fi
+echo "JAN""BEGIN $c"; printf %s "$r" | gzip -c | base64 | tr -d "\\n" | fold -w 76; echo; echo "JAN""END"
+"""
+
+
+def host(opts):
+    """Which machine owns a workspace. Only an exact project id counts; a path could exist on both."""
+    repo_id = opts.id.partition("::")[0]
+    found = next((r for r in orca("repo", "list")["repos"] if r["id"] == repo_id), None)
+    if found:
+        answer = {"kind": "local" if is_local(found) else "unsupported", "id": "", "name": ""}
+    else:
+        envs = orca("environment", "list")["environments"]
+        with ThreadPoolExecutor(8) as pool:
+            lists = list(pool.map(lambda e: try_orca("repo", "list", "--environment", e["id"]), envs))
+        answer = {"kind": "unknown", "id": "", "name": ""}
+        for env, (result, _) in zip(envs, lists):
+            match = next((r for r in (result or {}).get("repos", []) if r["id"] == repo_id), None)
+            if match:
+                ok = is_local(match) and env.get("hostPlatform") != "win32"
+                answer = {"kind": "paired" if ok else "unsupported", "id": env["id"], "name": env["name"]}
+                break
+    print(json.dumps(answer, ensure_ascii=False))
+    return 0
+
+
+def parse_remote(text):
+    """(exit code, output) between the markers, or None while the command still runs."""
+    m = re.search(r"JANBEGIN (\w+)\s(.*?)JANEND", text, re.S)
+    if not m:
+        return None
+    return m[1], gzip.decompress(base64.b64decode(re.sub(r"\s", "", m[2]))).decode("utf-8", "replace")
+
+
+def read_terminal(env, handle):
+    """Everything the terminal printed. A tail alone is cut at a line limit."""
+    lines, cursor = [], "0"
+    while True:
+        result, error = try_orca("terminal", "read", "--environment", env, "--terminal", handle,
+                                 "--cursor", cursor, "--limit", "1000")
+        if error:
+            return None, error
+        t = result["terminal"]
+        lines += t["tail"]
+        if not t.get("limited") or t.get("nextCursor") in (None, cursor):
+            return "\n".join(lines), None if t.get("status") == "running" else "the terminal closed"
+        cursor = t["nextCursor"]
+
+
+def clean_paired(opts):
+    env = opts.on
+    trees, error = try_orca("worktree", "list", "--environment", env, "--limit", "10000")
+    if error:
+        sys.exit(f"error: cannot reach the paired machine: {error}")
+    # A main checkout is never removed, so the terminal does not put a candidate in use.
+    main = next((w for w in trees["worktrees"]
+                 if w.get("isMainWorktree") and w.get("hostId") in (None, "local")), None)
+    if not main:
+        print(json.dumps({"items": []}))
+        return 0
+    args = ["clean", "--json", "--merged-days", str(opts.merged_days), "--idle-days", str(opts.idle_days)]
+    if opts.apply:
+        args.append("--apply")
+    for path in opts.only or ():
+        if not path.isprintable():
+            sys.exit(f"error: unsupported characters in path: {path!r}")
+        args += ["--only", path]
+    script = "; ".join(REMOTE.strip().splitlines()).replace("do;", "do").replace("ARGS", shlex.join(args))
+    created, error = try_orca("terminal", "create", "--environment", env, "--worktree", "id:" + main["id"],
+                              "--title", "Worktree Janitor", "--command", " sh -c " + shlex.quote(script),
+                              timeout=60)
+    if error:
+        sys.exit(f"error: cannot open a terminal on the paired machine: {error}")
+    handle = created["terminal"]["handle"]
+    started, misses = time.time(), 0
+    try:
+        while True:
+            time.sleep(1 if time.time() - started < 20 else 4)
+            text, error = read_terminal(env, handle)
+            answer = parse_remote(text or "")
+            if answer:
+                break
+            misses = misses + 1 if error else 0
+            if misses == 5 or time.time() - started > 1800:
+                sys.exit(f"error: no result from the paired machine ({error or 'timed out'})"
+                         + ("; some worktrees may have been removed, scan again" if opts.apply else ""))
+    finally:
+        try_orca("terminal", "close", "--environment", env, "--terminal", handle, "--tab")
+    code, output = answer
+    if code == "missing":
+        sys.exit("error: Worktree Janitor is not installed on the paired machine")
+    if code != "0":
+        sys.exit(output.strip()[-2000:] or f"error: exit code {code}")
+    # Notes on stderr come before the result.
+    print(json.dumps(json.loads(output.strip().splitlines()[-1]), ensure_ascii=False))
+    return 0
+
+
 def remove(repo, path, managed):
     # Neither form is forced, so Orca and git repeat their own checks. Branches stay.
     key = path_key(path)
@@ -471,13 +600,18 @@ def remove(repo, path, managed):
 
 
 def clean(opts):
+    if opts.on:
+        return clean_paired(opts)
     managed, pinned = {}, set()
     if opts.repo:
         repos = [os.path.realpath(r) for r in opts.repo]
     else:
-        repos = [norm_path(r["path"]) for r in orca("repo", "list")["repos"] if r.get("kind") == "git"]
+        repos = [norm_path(r["path"]) for r in orca("repo", "list")["repos"]
+                 if r.get("kind") == "git" and is_local(r)]
     if not opts.no_orca:
         for w in orca("worktree", "list", "--limit", "10000")["worktrees"]:
+            if w.get("hostId") not in (None, "local"):
+                continue
             key = path_key(w["path"])
             managed[key] = w["path"]
             if w.get("isPinned"):
@@ -589,7 +723,7 @@ def has_setup(directory):
         return True
     main = path_key(os.path.realpath(trees[0]["worktree"]))
     for repo in orca("repo", "list")["repos"]:
-        if path_key(os.path.realpath(repo["path"])) == main:
+        if is_local(repo) and path_key(os.path.realpath(repo["path"])) == main:
             hooks = repo.get("hookSettings") or {}
             return bool((hooks.get("scripts") or {}).get("setup", "").strip())
     return True  # unknown repo: leave it alone
@@ -638,8 +772,12 @@ def main():
     c.add_argument("--repo", action="append", help="only this repo (repeatable; default: all Orca repos)")
     c.add_argument("--only", action="append", help="with --apply, remove exactly this path whatever its age (repeatable)")
     c.add_argument("--json", action="store_true", help="print the result as JSON")
+    c.add_argument("--on", metavar="ENV", help="run on this paired Orca machine; prints JSON")
     c.add_argument("--no-orca", action="store_true", help=argparse.SUPPRESS)
     c.set_defaults(func=clean)
+    h = sub.add_parser("host", help="tell which machine a workspace id belongs to")
+    h.add_argument("id")
+    h.set_defaults(func=host)
     opts = p.parse_args()
     return opts.func(opts)
 

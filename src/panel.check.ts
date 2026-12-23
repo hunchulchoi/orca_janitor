@@ -2,7 +2,8 @@ import { defineCheck } from 'orca/testing'
 
 const item = (path: string, action: string, reason: string) => ({ repo: '/r', path, action, reason, bytes: 5 * 1024 ** 3, deletable: reason !== 'uncommitted changes' })
 // `lastAuto` and `autoClean: false` keep check from running the real CLI.
-const base = { busy: null, scannedAt: 1, lastAuto: 1, error: null, items: [] as unknown[] }
+const host = { kind: 'local', id: '', name: '' }
+const base = { host, busy: null, scannedAt: 1, lastAuto: 1, error: null, items: [] as unknown[] }
 const settings = { autoClean: false }
 
 export default defineCheck({

@@ -1,31 +1,58 @@
 import {
-  atom, Badge, Button, Callout, Collapsible, EmptyState, Heading, List, ListItem, plugin, read,
+  atom, Badge, Button, Callout, Collapsible, EmptyState, Heading, List, ListItem, on, plugin, read,
   RelativeTime, Row, set, settings, Spinner, Stack, Switch, Table, Text, type PanelContext
 } from 'orca'
-import { formatBytes, totalBytes, type Item, type State } from './protocol'
+import { formatBytes, totalBytes, type Host, type Item, type State } from './protocol'
 
 const state = atom<State | null>(null)
 const auto = atom(false)
 const selected = atom<string[]>([])
-/** Paths shown when the person pressed a delete button; only these are removed. */
-const confirming = atom<string[] | null>(null)
+/** What was shown when the person pressed a delete button. Only this is removed, and only on that
+ * machine, even if another workspace gets focus before they confirm. */
+const confirming = atom<{ host: Host; items: Item[] } | null>(null)
+
+const hostName = (on: Host) =>
+  on.kind === 'local' ? '이 PC' : on.name || (on.kind === 'unknown' ? '알 수 없는 PC' : '원격 PC')
+const sameHost = (a: Host, b: Host) => a.kind === b.kind && a.id === b.id
+const usable = (on: Host) => on.kind === 'local' || on.kind === 'paired'
+
+function show(next: State): void {
+  const before = read(state)
+  if (!before || !sameHost(before.host, next.host)) set(selected, [])
+  set(state, next)
+  if (usable(next.host) && next.scannedAt === null && !next.error && !next.busy) {
+    void plugin.request('janitor.scan', { host: next.host })
+  }
+}
 
 export function setup(ctx: PanelContext): void {
   const loadAuto = () => void settings.get('autoClean').then((value) => set(auto, value === true))
   ctx.subscriptions.push(
-    plugin.on('janitor.changed', (next) => set(state, next)),
+    plugin.on('janitor.changed', (next) => {
+      const now = read(state)
+      if (now && sameHost(now.host, next.host)) show(next)
+    }),
+    on('workspace.changed', follow),
     settings.onDidChange(loadAuto))
   loadAuto()
-  void plugin.request('janitor.state').then((next) => {
-    set(state, next)
-    if (next.scannedAt === null) void plugin.request('janitor.scan')
+  follow()
+}
+
+let asked = 0
+/** Shows the machine of the focused workspace; the worker knows which one that is. */
+function follow(): void {
+  const mine = ++asked
+  void plugin.request('janitor.state', undefined, { timeoutMs: 90_000 }).then((next) => {
+    if (mine === asked) show(next)
   })
 }
 
-async function clean(paths: string[]): Promise<void> {
+async function clean(target: { host: Host; items: Item[] }): Promise<void> {
   set(confirming, null)
   set(selected, [])
-  await plugin.request('janitor.clean', { paths })
+  await plugin.request('janitor.clean', {
+    host: target.host, paths: target.items.map((item) => item.path)
+  })
 }
 
 const name = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path
@@ -49,7 +76,6 @@ export default function Panel() {
   const targets = by('would remove')
   const pending = read(confirming)
   const chosen = now.items.filter((item) => item.deletable && read(selected).includes(item.path))
-  const asked = now.items.filter((item) => pending?.includes(item.path))
   const failed = by('failed')
   const present = now.items
     .filter((item) => item.action !== 'removed')
@@ -58,19 +84,29 @@ export default function Panel() {
     <Stack gap="md">
       <Row justify="between">
         <Heading>Worktree 정리</Heading>
-        <Badge tone={targets.length ? 'warning' : 'neutral'}>{targets.length}</Badge>
+        <Badge tone={now.host.kind === 'local' ? 'neutral' : 'accent'}>{hostName(now.host)}</Badge>
       </Row>
-      <Switch
-        label="매일 자동 정리"
-        checked={read(auto)}
-        onChange={(on) => settings.set('autoClean', on)}
-      />
+      {now.host.kind === 'local' ? (
+        <Switch
+          label="매일 자동 정리"
+          checked={read(auto)}
+          onChange={(on) => settings.set('autoClean', on)}
+        />
+      ) : now.host.kind === 'paired' ? (
+        <Text muted size="xs">매일 자동 정리는 그 PC의 Orca에서 켭니다. 검사할 때 그 PC에 터미널이 잠깐 열립니다.</Text>
+      ) : (
+        <Callout tone="warning" title={now.host.kind === 'unknown' ? '어느 PC인지 알 수 없습니다' : '지원하지 않는 PC입니다'}>
+          {now.host.kind === 'unknown'
+            ? '연결된 PC가 꺼져 있을 수 있습니다. 켠 뒤 1분쯤 지나 workspace를 다시 선택하세요.'
+            : 'Orca로 페어링한 macOS와 Linux PC만 검사할 수 있습니다.'}
+        </Callout>
+      )}
       {now.error ? <Callout tone="danger" title="실행 실패">{now.error}</Callout> : null}
       {now.busy ? <Spinner label={now.busy === 'scan' ? '검사 중' : '정리 중'} /> : null}
       {pending ? (
-        <Callout tone="warning" title={`worktree ${pending.length}개(${size(asked)})를 삭제할까요?`}>
+        <Callout tone="warning" title={`${hostName(pending.host)}에서 worktree ${pending.items.length}개(${size(pending.items)})를 삭제할까요?`}>
           <Stack gap="sm">
-            <Text size="sm">{asked.map((item) => name(item.path)).join(', ')}</Text>
+            <Text size="sm">{pending.items.map((item) => name(item.path)).join(', ')}</Text>
             <Text size="sm">폴더는 복구할 수 없습니다. 브랜치는 남습니다.</Text>
             <Row gap="xs">
               <Button tone="danger" onPress={() => clean(pending)}>삭제</Button>
@@ -78,20 +114,20 @@ export default function Panel() {
             </Row>
           </Stack>
         </Callout>
-      ) : (
+      ) : usable(now.host) ? (
         <Row gap="xs" wrap>
           <Button
             icon="refresh"
             variant="outline"
             disabled={now.busy !== null}
-            onPress={() => plugin.request('janitor.scan')}
+            onPress={() => plugin.request('janitor.scan', { host: now.host })}
           >
             검사
           </Button>
           <Button
             icon="delete"
             disabled={now.busy !== null || targets.length === 0}
-            onPress={() => set(confirming, targets.map((item) => item.path))}
+            onPress={() => set(confirming, { host: now.host, items: targets })}
           >
             정리
           </Button>
@@ -101,16 +137,16 @@ export default function Panel() {
               tone="danger"
               variant="outline"
               disabled={now.busy !== null}
-              onPress={() => set(confirming, chosen.map((item) => item.path))}
+              onPress={() => set(confirming, { host: now.host, items: chosen })}
             >
               {`선택 삭제 ${chosen.length}개`}
             </Button>
           ) : null}
         </Row>
-      )}
+      ) : null}
       {present.length ? (
         <Text size="sm">
-          전체 <Text weight="semibold">{size(present)}</Text> · 정리 가능{' '}
+          전체 <Text weight="semibold">{size(present)}</Text> · 정리 가능 {targets.length}개{' '}
           <Text weight="semibold">{size(targets)}</Text>
         </Text>
       ) : null}

@@ -15,9 +15,16 @@ Python 3.9+, Git 2.38+ 필요 (macOS에서 확인). `gh`에 로그인되어 있�
 개발할 때는 `orca plugin dev load .`을 쓴다.
 
 - 사이드바 패널: worktree별 디스크 사용량, 검사, 확인 후 정리, 골라서 삭제, 매일 자동 정리 스위치
-- 상태 표시줄: 정리 대상 개수
+- PC 자동 선택: 보고 있는 workspace가 있는 PC의 결과를 보여준다 (아래 참고)
+- 상태 표시줄: 이 PC의 정리 대상 개수
 - 매일 자동 정리: 기본 꺼짐. Orca가 켜져 있을 때만 동작
 - 새 worktree: Setup script도 `orca.yaml`도 없는 프로젝트면 `deps`를 자동 실행 (기본 켜짐)
+
+### 페어링한 다른 PC
+
+페어링한 PC(macOS, Linux)의 workspace를 선택하면 그 PC의 Orca에 터미널을 잠깐 열어 **그 PC에 설치된**
+이 plugin을 실행하고 결과를 가져온다. 안전 검사도 그 PC에서 한다. 매일 자동 정리는 PC마다 따로 켠다.
+SSH로만 연결한 서버와 Windows PC는 지원하지 않으며, 정리할 때 SSH 프로젝트는 건너뛴다.
 
 유예 기간과 자동 실행은 Settings → Plugins에서 바꾼다.
 
@@ -43,6 +50,7 @@ Orca 프로젝트 설정의 Setup script에 등록:
 ./orca-janitor clean                       # 미리보기 (삭제 안 함)
 ./orca-janitor clean --apply               # 삭제
 ./orca-janitor clean --apply --only PATH   # 기간과 상관없이 이것만 삭제 (안전 검사는 유지)
+./orca-janitor clean --on "mac mini"        # 페어링한 PC에서 미리보기 (JSON)
 ./orca-janitor clean --merged-days 0.5 --idle-days 14 --repo PATH
 ```
 

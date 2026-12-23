@@ -9,7 +9,16 @@ export type Item = {
   /** Passes the safety checks, so the person may remove it whatever its age. */
   deletable: boolean
 }
+/** Which machine a workspace is on. Paired ones run their own copy of the janitor. */
+export type Host = {
+  kind: 'local' | 'paired' | 'unsupported' | 'unknown'
+  /** The paired environment's id; empty otherwise. */
+  id: string
+  name: string
+}
+export const LOCAL: Host = { kind: 'local', id: '', name: '' }
 export type State = {
+  host: Host
   busy: 'scan' | 'clean' | null
   items: Item[]
   scannedAt: number | null
@@ -29,10 +38,11 @@ export function formatBytes(bytes: number | null): string {
 
 declare module 'orca' {
   interface PluginRequests {
+    /** The state of the machine the focused workspace is on. */
     'janitor.state': { output: State }
     /** Both answer at once; the result arrives as `janitor.changed`. */
-    'janitor.scan': { output: { started: boolean } }
-    'janitor.clean': { input: { paths: string[] }; output: { started: boolean } }
+    'janitor.scan': { input: { host: Host }; output: { started: boolean } }
+    'janitor.clean': { input: { host: Host; paths: string[] }; output: { started: boolean } }
   }
   interface PluginPanelEvents {
     'janitor.changed': State
